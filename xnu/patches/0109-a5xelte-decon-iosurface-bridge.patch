@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index c1ca075..f9e1a02 100644
+index c1ca075..7c2e65e 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -38,7 +38,7 @@
@@ -11,25 +11,11 @@ index c1ca075..f9e1a02 100644
  #include <IOKit/IOService.h>
  #include <IOKit/IOUserClient.h>
  #include <IOKit/IOKitKeys.h>
-@@ -69,7 +69,11 @@ enum {
- #define SWEET_FB_NOTIFY_TYPES           8
- #define SWEET_FB_NOTIFY_VSYNC           5
- #define SWEET_FB_VSYNC_US               16667
-+#if defined(ARM64_BOARD_CONFIG_A5XELTE)
-+#define SWEET_FB_DOT_PITCH              295     /* 720x1440 across 5.45" Redmi 7A panel */
-+#else
- #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
-+#endif
- /*
-  * The iOS userland only has status bar / layout data for real iPhone
-  * screens (UIKit: "No status bar visual provider for screen", the red
-@@ -158,13 +162,21 @@ AppleCLCD::start(IOService *provider)
+@@ -158,11 +158,18 @@ AppleCLCD::start(IOService *provider)
  		return false;
  	}
  	PE_current_console(&video);
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE)
-+	/* pine (Redmi 7A): LK continuous-splash framebuffer at 0x90000000,
-+	 * 720x1440 RGB888 (3 bytes/pixel, video-mode ILI9881C panel). */
 +	fPhys = 0x90000000ULL;
 +	fWidth = 720;
 +	fHeight = 1440;
@@ -39,13 +25,13 @@ index c1ca075..f9e1a02 100644
  	fWidth = (uint32_t)video.v_width;
  	fHeight = (uint32_t)video.v_height;
  	fRowBytes = (uint32_t)video.v_rowBytes;
-+#endif
 -	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
++#endif
 +	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 3) {
  		IOLog("SWEET FB: no boot framebuffer\n");
  		return false;
  	}
-@@ -170,10 +182,12 @@ AppleCLCD::start(IOService *provider)
+@@ -170,10 +177,12 @@ AppleCLCD::start(IOService *provider)
  	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
  	fLogicalW = fWidth;
  	fLogicalH = fHeight;
@@ -58,19 +44,7 @@ index c1ca075..f9e1a02 100644
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
  	fLock = IOLockAlloc();
-@@ -317,7 +331,11 @@ AppleCLCD::present(const uint8_t *rec)
- 	if (!fConsolePaused) {
- 		int quiet = 0;
- 		fConsolePaused = true;
-+#if defined(ARM64_BOARD_CONFIG_A5XELTE)
-+		if (PE_parse_boot_argn("a5fb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
-+#else
- 		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
-+#endif
- 			/* Not PE_initialize_console(kPEDisableScreen): its console switch
- 			 * writes the read-only-late cons_ops_index and panics. */
- 			sweet_console_muted = 1;
-@@ -382,9 +400,22 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -392,9 +401,19 @@ AppleCLCD::present(const uint8_t *rec)
  		}
  		if (src != 0 && bpe == 4) {
  			for (int32_t y = 0; y < h; y++) {
@@ -83,11 +57,8 @@ index c1ca075..f9e1a02 100644
 +					uint8_t *dp = (uint8_t *)(fPixels +
 +					    (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 3);
 +					for (int32_t x = 0; x < w; x++) {
-+						dp[0] = sp[0];
-+						dp[1] = sp[1];
-+						dp[2] = sp[2];
-+						dp += 3;
-+						sp += 4;
++						dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
++						dp += 3; sp += 4;
 +					}
 +				} else {
 +					memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
@@ -96,7 +67,7 @@ index c1ca075..f9e1a02 100644
  			}
  		}
  		s->release();
-@@ -568,4 +599,4 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -568,4 +587,4 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	}
  	return ret;
  }

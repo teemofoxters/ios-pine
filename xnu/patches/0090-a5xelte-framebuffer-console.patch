@@ -1,13 +1,12 @@
 diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
-index 19f27cd..a4c8f11 100644
+index 19f27cd..011e0ee 100644
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -710,12 +710,43 @@ static volatile uint32_t *fbcon_base;
+@@ -721,13 +721,39 @@ static volatile uint32_t *fbcon_base;
  static uint32_t fbcon_width, fbcon_height, fbcon_stride;
  static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
  
 +#if defined(A5XELTE)
-+/* pine: mirror serial console to Linux ramoops (0x9ff00000, 512 KiB, no ECC) */
 +struct pine_prb { uint32_t sig, start, size; uint8_t data[]; };
 +static volatile struct pine_prb *pine_prb;
 +#define PINE_PRB_CAP (0x80000u - 12u)
@@ -39,18 +38,14 @@ index 19f27cd..a4c8f11 100644
 -			line[x] = FBCON_BG;
 +		if (fbcon_stride == fbcon_width * 3) {
 +			volatile uint8_t *line = (volatile uint8_t *)fbcon_base + y * fbcon_stride;
-+			for (uint32_t x = 0; x < fbcon_stride; x++) {
-+				line[x] = 0;
-+			}
++			for (uint32_t x = 0; x < fbcon_stride; x++) line[x] = 0;
 +		} else {
 +			volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
-+			for (uint32_t x = 0; x < fbcon_width; x++) {
-+				line[x] = FBCON_BG;
-+			}
++			for (uint32_t x = 0; x < fbcon_width; x++) line[x] = FBCON_BG;
  		}
  	}
  }
-@@ -748,6 +779,9 @@ fbcon_transmit_ready(void)
+@@ -761,6 +787,9 @@ fbcon_transmit_ready(void)
  static void
  fbcon_transmit_data(uint8_t c)
  {
@@ -60,7 +55,7 @@ index 19f27cd..a4c8f11 100644
  	if (c == '\r') {
  		fbcon_col = 0;
  		return;
-@@ -762,11 +796,24 @@ fbcon_transmit_data(uint8_t c)
+@@ -776,11 +805,23 @@ fbcon_transmit_data(uint8_t c)
  	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
  	for (uint32_t gy = 0; gy < 16; gy++) {
  		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
@@ -89,7 +84,7 @@ index 19f27cd..a4c8f11 100644
  				}
  			}
  		}
-@@ -818,7 +865,12 @@ fbcon_probe(void)
+@@ -818,7 +859,12 @@ fbcon_probe(void)
  	uint32_t const *val;
  	unsigned int size;
  
@@ -102,7 +97,7 @@ index 19f27cd..a4c8f11 100644
  	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
  		return;
  	}
-@@ -831,7 +883,7 @@ fbcon_probe(void)
+@@ -831,7 +877,7 @@ fbcon_probe(void)
  	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess) {
  		fbcon_stride = *val;
  	}
