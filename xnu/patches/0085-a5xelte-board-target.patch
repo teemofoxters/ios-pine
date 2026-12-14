@@ -181,7 +181,7 @@ index 0000000..f8d4288
 +
 +/* Exynos7580 has a GICv2 distributor and CPU interface, not GICv3. */
 +#define HAS_GIC_V3                    0
-+#define A5XELTE_VTIMER_INTID         27
++#define A5XELTE_VTIMER_INTID         20
 +
 +#ifndef ASSEMBLER
 +#define PLATFORM_PANIC_LOG_DISABLED

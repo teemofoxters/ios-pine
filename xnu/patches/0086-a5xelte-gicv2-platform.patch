@@ -230,11 +230,11 @@ index 6089db9..9b2e99f 100644
 +	}
 +	/* INTID 27 is the virtual timer PPI; SGI 1 is the local self signal. */
 +	a5_gic_write32(a5_gicd_base, 0x080,
-+	    a5_gic_read32(a5_gicd_base, 0x080) | (1U << 27) | (1U << 1));
++	    a5_gic_read32(a5_gicd_base, 0x080) | (1U << 20) | (1U << 1));
 +	for (unsigned int i = 0; i < 32; i += 4) {
 +		a5_gic_write32(a5_gicd_base, 0x400 + i, 0xa0a0a0a0U);
 +	}
-+	a5_gic_write32(a5_gicd_base, 0x100, (1U << 27) | (1U << 1));
++	a5_gic_write32(a5_gicd_base, 0x100, (1U << 20) | (1U << 1));
 +	a5_gic_write32(a5_gicc_base, 0x004, 0xff); /* GICC_PMR */
 +	a5_gic_write32(a5_gicc_base, 0x008, 0);    /* GICC_BPR */
 +	a5_gic_write32(a5_gicc_base, 0x000,
