@@ -124,7 +124,7 @@ index bbe6515..0da3b8b 100644
 +		IOSleep(1);
 +	}
 +	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
-+	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
++	if (topology->boot_cpu->cpu_id != 0 || (topology->boot_cpu->phys_id != 0 && topology->boot_cpu->phys_id != 0x100)) {
 +		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
 +	}
 +	for (unsigned int i = 0; i < topology->num_cpus; i++) {

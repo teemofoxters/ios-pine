@@ -41,8 +41,8 @@ def child(node, name):
 
 def build():
     root = mkadt.build(seed=os.urandom(64), qemu=True)
-    set_prop(root, 'compatible', mkadt.cstr('xiaomi,pine') +
-             mkadt.cstr('qcom,sdm439') + mkadt.cstr('AppleARM'))
+    set_prop(root, 'compatible', mkadt.cstr('samsung,a5xelte') +
+             mkadt.cstr('xiaomi,pine') + mkadt.cstr('qcom,sdm439') + mkadt.cstr('AppleARM'))
     chosen = child(root, 'chosen')
     buttons = child(root, 'buttons')
     set_prop(buttons, 'home-button-type', mkadt.u32(2))

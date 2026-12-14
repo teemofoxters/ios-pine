@@ -30,7 +30,7 @@ index da59f72..6996772 100644
 -	/* MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A76 */
 +#if defined(A5XELTE)
 +	/* Only CPU0 is described and tested for the Exynos7580 port. */
-+	if (cpu->phys_id != 0 || topology->num_cpus != 1) {
++	if ((cpu->phys_id != 0 && cpu->phys_id != 0x100) || topology->num_cpus != 1) {
 +		panic(CPU_PORT_NAME " CPU: unsupported topology cpu=%u mpidr=0x%x count=%u",
 +		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
 +	}
@@ -100,7 +100,7 @@ index da59f72..6996772 100644
  	}
 -	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
 +	/* Both current ADTs describe CPU0 as the boot CPU. */
- 	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+ 	if (topology->boot_cpu->cpu_id != 0 || (topology->boot_cpu->phys_id != 0 && topology->boot_cpu->phys_id != 0x100)) {
 -		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
 +		panic(CPU_PORT_NAME " CPU: expected boot MPIDR 0 and logical CPU 0");
  	}
