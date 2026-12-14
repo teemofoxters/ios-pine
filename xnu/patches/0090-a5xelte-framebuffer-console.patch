@@ -1,0 +1,113 @@
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 19f27cd..a4c8f11 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -710,12 +710,43 @@ static volatile uint32_t *fbcon_base;
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride;
+ static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
+ 
++#if defined(A5XELTE)
++/* pine: mirror serial console to Linux ramoops (0x9ff00000, 512 KiB, no ECC) */
++struct pine_prb { uint32_t sig, start, size; uint8_t data[]; };
++static volatile struct pine_prb *pine_prb;
++#define PINE_PRB_CAP (0x80000u - 12u)
++
++static void
++pine_prb_putc(uint8_t c)
++{
++	if (!pine_prb || pine_prb->sig != 0x43474244u) {
++		return;
++	}
++	uint32_t st = pine_prb->start;
++	if (st >= PINE_PRB_CAP) st = 0;
++	pine_prb->data[st] = c;
++	if (++st >= PINE_PRB_CAP) st = 0;
++	pine_prb->start = st;
++	if (pine_prb->size < PINE_PRB_CAP) pine_prb->size++;
++	if (c == '\n') {
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++}
++#endif
++
+ static void
+ fbcon_clear_row(uint32_t row)
+ {
+ 	for (uint32_t y = row * 16 * FBCON_SCALE; y < (row + 1) * 16 * FBCON_SCALE; y++) {
+-		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
+-		for (uint32_t x = 0; x < fbcon_width; x++) {
+-			line[x] = FBCON_BG;
++		if (fbcon_stride == fbcon_width * 3) {
++			volatile uint8_t *line = (volatile uint8_t *)fbcon_base + y * fbcon_stride;
++			for (uint32_t x = 0; x < fbcon_stride; x++) {
++				line[x] = 0;
++			}
++		} else {
++			volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
++			for (uint32_t x = 0; x < fbcon_width; x++) {
++				line[x] = FBCON_BG;
++			}
+ 		}
+ 	}
+ }
+@@ -748,6 +779,9 @@ fbcon_transmit_ready(void)
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++#if defined(A5XELTE)
++	pine_prb_putc(c);
++#endif
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;
+@@ -762,11 +796,24 @@ fbcon_transmit_data(uint8_t c)
+ 	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
+ 	for (uint32_t gy = 0; gy < 16; gy++) {
+ 		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
+-			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
+-			for (uint32_t gx = 0; gx < 8; gx++) {
+-				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
+-				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
+-					line[gx * FBCON_SCALE + sx] = px;
++			if (fbcon_stride == fbcon_width * 3) {
++				volatile uint8_t *line = (volatile uint8_t *)fbcon_base +
++				    (y0 + gy * FBCON_SCALE + sy) * fbcon_stride + x0 * 3;
++				for (uint32_t gx = 0; gx < 8; gx++) {
++					uint8_t v = (glyph[gy] & (1u << gx)) ? 0xffu : 0x00u;
++					for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
++						uint32_t off = (gx * FBCON_SCALE + sx) * 3;
++						line[off] = v; line[off + 1] = v; line[off + 2] = v;
++					}
++				}
++			} else {
++				volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
++				for (uint32_t gx = 0; gx < 8; gx++) {
++					uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
++					for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
++						line[gx * FBCON_SCALE + sx] = px;
++					}
+ 				}
+ 			}
+ 		}
+@@ -818,7 +865,12 @@ fbcon_probe(void)
+ 	uint32_t const *val;
+ 	unsigned int size;
+ 
++#if defined(A5XELTE)
++	pine_prb = (volatile struct pine_prb *)ml_io_map_wcomb(0x9ff00000ULL, 0x80000ULL);
++	if (SecureDTFindEntry("name", "a5xelte-fbcon", &entry) != kSuccess ||
++#else
+ 	if (SecureDTFindEntry("name", "sweet-fbcon", &entry) != kSuccess ||
++#endif
+ 	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
+ 		return;
+ 	}
+@@ -831,7 +883,7 @@ fbcon_probe(void)
+ 	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess) {
+ 		fbcon_stride = *val;
+ 	}
+-	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 4) {
++	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 3) {
+ 		return;
+ 	}
+ 	sweet_early_mark(17, "fbcon config read; mapping");

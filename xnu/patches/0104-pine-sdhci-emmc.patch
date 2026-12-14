@@ -1,0 +1,556 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..eda6913 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/a5xelte_emmc.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+new file mode 100644
+index 0000000..f1b2c3d
+--- /dev/null
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -0,0 +1,465 @@
++/*
++ * Xiaomi Redmi 7A (pine, SDM439) Qualcomm MSM SDHCI eMMC block driver
++ * + ramoops (0x9ff00000) persistent console logger.
++ *
++ * Uses the cold-init sequence verified on pine bare metal (Stage 1c):
++ *   CORE_SW_RST -> HC_MODE_EN|FF_CLK_SW_RST_DIS -> PWRCTL ack ->
++ *   SDHCI SW_RESET_ALL -> 3.0V -> XO 400 kHz -> CMD0/1/2/3/7 -> 19.2 MHz
++ * Exposes the GPT "userdata" partition as /dev/emmcroot0.
++ */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern void delay(int usec);
++
++#define PINE_GCC_SDCC1_PA   0x01842000ULL
++#define PINE_SDHCI_CORE_PA  0x07824000ULL
++#define PINE_SDHCI_HC_PA    0x07824900ULL
++#define PINE_RAMOOPS_PA     0x9ff00000ULL
++#define PINE_RAMOOPS_SZ     0x00080000u
++#define PINE_PRB_CAP        (PINE_RAMOOPS_SZ - 12u)
++
++struct pine_log_prb { uint32_t sig, start, size; uint8_t data[]; };
++static volatile struct pine_log_prb *pine_log_prb;
++
++static vm_offset_t gcc_regs;
++static vm_offset_t core_regs;
++static vm_offset_t hc_regs;
++static uint64_t emmc_first_lba, emmc_nsectors;
++static uint32_t emmc_secsize = 512;
++static char emmc_partition_name[32] = "userdata";
++static bool emmc_writable;
++static bool emmc_hw_ready;
++static bool emmc_ready;
++static dev_t emmc_bdev;
++static uint8_t emmc_bounce[512];
++static LCK_GRP_DECLARE(a5xelte_emmc_grp, "a5xelte_emmc");
++static LCK_MTX_DECLARE(a5xelte_emmc_lock, &a5xelte_emmc_grp);
++
++static inline uint32_t rd32(vm_offset_t base, uint32_t off) { return *(volatile uint32_t *)(base + off); }
++static inline void wr32(vm_offset_t base, uint32_t off, uint32_t v) { *(volatile uint32_t *)(base + off) = v; }
++static inline void wr16(vm_offset_t base, uint32_t off, uint16_t v) { *(volatile uint16_t *)(base + off) = v; }
++static inline void wr8(vm_offset_t base, uint32_t off, uint8_t v)   { *(volatile uint8_t *)(base + off) = v; }
++
++void a5xelte_log_append(const char *c, int size);
++void
++a5xelte_log_append(const char *c, int size)
++{
++	if (!pine_log_prb || pine_log_prb->sig != 0x43474244u || size <= 0) {
++		return;
++	}
++	for (int i = 0; i < size; i++) {
++		uint32_t st = pine_log_prb->start;
++		if (st >= PINE_PRB_CAP) st = 0;
++		pine_log_prb->data[st] = (uint8_t)c[i];
++		if (++st >= PINE_PRB_CAP) st = 0;
++		pine_log_prb->start = st;
++		if (pine_log_prb->size < PINE_PRB_CAP) pine_log_prb->size++;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++sdhci_pwrctl_ack(void)
++{
++	uint32_t st = rd32(core_regs, 0xdc);
++	if (!st) return;
++	wr32(core_regs, 0xe4, st);
++	uint32_t ctl = rd32(core_regs, 0xe8);
++	if (st & 0x3u) ctl |= 0x1u;
++	if (st & 0xcu) ctl |= 0x4u;
++	wr32(core_regs, 0xe8, ctl);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++sdhci_set_clock(uint32_t div)
++{
++	wr16(hc_regs, 0x2c, 0);
++	uint16_t clk = (uint16_t)(((div & 0xffu) << 8) | (((div >> 8) & 3u) << 6) | 0x01u);
++	wr16(hc_regs, 0x2c, clk);
++	for (int i = 0; i < 10000; i++) {
++		if (rd32(hc_regs, 0x2c) & 0x02u) break;
++		delay(1);
++	}
++	wr16(hc_regs, 0x2c, (uint16_t)(clk | 0x04u));
++	delay(100);
++}
++
++static int
++sdhci_wait_ready(uint32_t mask)
++{
++	for (int i = 0; i < 200000; i++) {
++		if ((rd32(hc_regs, 0x24) & mask) == 0) return 0;
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++sdhci_cmd(uint16_t cmd_reg, uint32_t arg, uint32_t *resp0)
++{
++	int err = sdhci_wait_ready(3u);
++	if (err) return err;
++	wr32(hc_regs, 0x30, 0xffffffffu);
++	wr32(hc_regs, 0x08, arg);
++	wr32(hc_regs, 0x0c, (uint32_t)cmd_reg << 16);
++	for (int i = 0; i < 200000; i++) {
++		uint32_t st = rd32(hc_regs, 0x30);
++		if (st & 0x8001u) {
++			wr32(hc_regs, 0x30, st);
++			if (st & 0x8000u) return EIO;
++			if (resp0) *resp0 = rd32(hc_regs, 0x10);
++			return 0;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++sdhci_read_sector(uint32_t lba, void *dst)
++{
++	uint32_t *buf = (uint32_t *)dst;
++	int err = sdhci_wait_ready(3u);
++	if (err) return err;
++	wr32(hc_regs, 0x30, 0xffffffffu);
++	wr32(hc_regs, 0x04, (1u << 16) | 0x7200u);
++	wr32(hc_regs, 0x08, lba);
++	wr32(hc_regs, 0x0c, (((17u << 8) | 0x3au) << 16) | 0x0010u);
++	for (int i = 0; i < 300000; i++) {
++		uint32_t st = rd32(hc_regs, 0x30);
++		if (st & 0x8000u) { wr32(hc_regs, 0x30, st); return EIO; }
++		if (st & 0x0020u) {
++			wr32(hc_regs, 0x30, 0x0021u);
++			for (int w = 0; w < 128; w++)
++				buf[w] = rd32(hc_regs, 0x20);
++			for (int j = 0; j < 300000; j++) {
++				uint32_t s2 = rd32(hc_regs, 0x30);
++				if (s2 & 0x0002u) { wr32(hc_regs, 0x30, s2); return 0; }
++				if (s2 & 0x8000u) { wr32(hc_regs, 0x30, s2); return EIO; }
++				delay(1);
++			}
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++sdhci_write_sector(uint32_t lba, const void *src)
++{
++	if (!emmc_writable || lba < emmc_first_lba || lba - emmc_first_lba >= emmc_nsectors) {
++		return EROFS;
++	}
++	const uint32_t *buf = (const uint32_t *)src;
++	int err = sdhci_wait_ready(3u);
++	if (err) return err;
++	wr32(hc_regs, 0x30, 0xffffffffu);
++	wr32(hc_regs, 0x04, (1u << 16) | 0x7200u);
++	wr32(hc_regs, 0x08, lba);
++	/* CMD24: WRITE_SINGLE_BLOCK, TRANSFER_MODE=0x0000 (WRITE, single, PIO) */
++	wr32(hc_regs, 0x0c, (((24u << 8) | 0x3au) << 16) | 0x0000u);
++	for (int i = 0; i < 300000; i++) {
++		uint32_t st = rd32(hc_regs, 0x30);
++		if (st & 0x8000u) { wr32(hc_regs, 0x30, st); return EIO; }
++		if (st & 0x0010u) { /* BUFFER_WRITE_READY */
++			wr32(hc_regs, 0x30, 0x0011u);
++			for (int w = 0; w < 128; w++)
++				wr32(hc_regs, 0x20, buf[w]);
++			for (int j = 0; j < 500000; j++) {
++				uint32_t s2 = rd32(hc_regs, 0x30);
++				if (s2 & 0x0002u) { wr32(hc_regs, 0x30, s2); return 0; }
++				if (s2 & 0x8000u) { wr32(hc_regs, 0x30, s2); return EIO; }
++				delay(1);
++			}
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++emmc_map_and_init(void)
++{
++	if (emmc_hw_ready) return 0;
++	if (!pine_log_prb) {
++		pine_log_prb = (volatile struct pine_log_prb *)ml_io_map_wcomb(PINE_RAMOOPS_PA, PINE_RAMOOPS_SZ);
++	}
++	gcc_regs  = ml_io_map(PINE_GCC_SDCC1_PA, 0x1000);
++	core_regs = ml_io_map(PINE_SDHCI_CORE_PA, 0x900);
++	hc_regs   = ml_io_map(PINE_SDHCI_HC_PA, 0x1000);
++	if (!gcc_regs || !core_regs || !hc_regs) {
++		printf("PINE eMMC: ml_io_map failed\n");
++		return ENXIO;
++	}
++
++	/* Ensure APPS + AHB clocks enabled */
++	wr32(gcc_regs, 0x18, rd32(gcc_regs, 0x18) | 1u);
++	wr32(gcc_regs, 0x1c, rd32(gcc_regs, 0x1c) | 1u);
++	delay(100);
++
++	/* Reset MCI core & enable SDHCI HC mode */
++	wr32(core_regs, 0x00, rd32(core_regs, 0x00) | (1u << 7));
++	delay(1000);
++	for (int i = 0; i < 1000 && (rd32(core_regs, 0x00) & (1u << 7)); i++) delay(10);
++
++	wr32(hc_regs, 0x10c, 0x00000a1cu | (1u << 15));
++	wr32(hc_regs, 0x1b0, rd32(hc_regs, 0x1b0) & ~(1u << 15));
++	wr32(core_regs, 0x78, 0x1u);
++	wr32(core_regs, 0x78, 0x1u | (1u << 13));
++	sdhci_pwrctl_ack();
++
++	wr8(hc_regs, 0x2f, 0x01);
++	for (int i = 0; i < 1000 && (rd32(hc_regs, 0x2c) & (1u << 24)); i++) delay(10);
++	sdhci_pwrctl_ack();
++
++	wr8(hc_regs, 0x28, 0x00);
++	wr8(hc_regs, 0x29, 0x0b);
++	delay(1000);
++	sdhci_pwrctl_ack();
++	wr8(hc_regs, 0x2e, 0x0e);
++	wr32(hc_regs, 0x34, 0x027f003bu);
++	wr32(hc_regs, 0x38, 0);
++
++	/* XO 19.2 MHz -> div 24 = 400 kHz */
++	wr32(gcc_regs, 0x08, 0x00000000u);
++	wr32(gcc_regs, 0x04, 0x00000001u);
++	for (int i = 0; i < 1000 && (rd32(gcc_regs, 0x04) & 1u); i++) delay(1);
++	sdhci_set_clock(24);
++
++	uint32_t r = 0;
++	int err = sdhci_cmd((0u << 8) | 0x00u, 0, &r);
++	if (err) { printf("PINE eMMC: CMD0 err=%d\n", err); return err; }
++	delay(2000);
++
++	for (int tries = 0; tries < 200; tries++) {
++		err = sdhci_cmd((1u << 8) | 0x02u, 0x40ff8080u, &r);
++		if (err) return err;
++		if (r & 0x80000000u) break;
++		delay(5000);
++	}
++	if (!(r & 0x80000000u)) { printf("PINE eMMC: CMD1 timeout ocr=0x%x\n", r); return ETIMEDOUT; }
++	if ((err = sdhci_cmd((2u << 8) | 0x09u, 0, &r)) != 0) return err;
++	if ((err = sdhci_cmd((3u << 8) | 0x1au, 1u << 16, &r)) != 0) return err;
++	if ((err = sdhci_cmd((7u << 8) | 0x1bu, 1u << 16, &r)) != 0) return err;
++
++	/* Upgrade to 8-bit bus width (EXT_CSD[183]=2) and 19.2 MHz SDR */
++	if (sdhci_cmd((6u << 8) | 0x1bu, 0x03b70200u, &r) == 0) {
++		for (int i = 0; i < 10000; i++) {
++			if (sdhci_cmd((13u << 8) | 0x1au, 1u << 16, &r) == 0 && ((r >> 9) & 0xf) == 4)
++				break;
++			delay(100);
++		}
++		wr8(hc_regs, 0x28, 0x20); /* 8-bit bus width */
++	}
++	sdhci_set_clock(0); /* 19.2 MHz */
++	emmc_hw_ready = true;
++	printf("PINE eMMC: SDHCI initialized (8-bit 19.2 MHz)\n");
++	return 0;
++}
++
++static int
++emmc_find_root_partition(void)
++{
++	char arg[32];
++	if (PE_parse_boot_argn("emmcroot", arg, sizeof(arg)) && arg[0]) {
++		strlcpy(emmc_partition_name, arg, sizeof(emmc_partition_name));
++	}
++	uint32_t wr = 0;
++	if (PE_parse_boot_argn("emmcwrite", &wr, sizeof(wr)) && wr == 1) {
++		emmc_writable = true;
++	}
++
++	int err = sdhci_read_sector(1, emmc_bounce);
++	if (err) { printf("PINE eMMC: GPT read err=%d\n", err); return err; }
++	uint32_t *hdr = (uint32_t *)emmc_bounce;
++	if (hdr[0] != 0x20494645u || hdr[1] != 0x54524150u) {
++		printf("PINE eMMC: bad GPT sig 0x%x 0x%x\n", hdr[0], hdr[1]);
++		return ENOENT;
++	}
++	uint32_t num_ents = hdr[20];
++	uint64_t part_lba = ((uint64_t)hdr[19] << 32) | hdr[18];
++
++	emmc_first_lba = 0;
++	emmc_nsectors = 0;
++	for (uint32_t s = 0; s < 32 && s * 4 < num_ents; s++) {
++		if ((err = sdhci_read_sector((uint32_t)part_lba + s, emmc_bounce)) != 0)
++			return err;
++		for (int e = 0; e < 4; e++) {
++			const uint8_t *ent = emmc_bounce + e * 128;
++			uint64_t first = *(const uint64_t *)(ent + 32);
++			uint64_t last  = *(const uint64_t *)(ent + 40);
++			if (first == 0 && last == 0) continue;
++			char name[40];
++			int k = 0;
++			for (int c = 0; c < 36; c++) {
++				uint16_t ch = *(const uint16_t *)(ent + 56 + c * 2);
++				if (!ch) break;
++				name[k++] = (ch < 128) ? (char)ch : '?';
++			}
++			name[k] = 0;
++			if (strcmp(name, emmc_partition_name) == 0) {
++				emmc_first_lba = first;
++				emmc_nsectors = last - first + 1;
++				printf("PINE eMMC: found GPT '%s' lba=0x%llx secs=0x%llx (%llu MiB) %s\n",
++				    name, (unsigned long long)first, (unsigned long long)emmc_nsectors,
++				    (unsigned long long)(emmc_nsectors / 2048),
++				    emmc_writable ? "RW" : "RO");
++				return 0;
++			}
++		}
++	}
++	printf("PINE eMMC: GPT partition '%s' not found\n", emmc_partition_name);
++	return ENOENT;
++}
++
++void
++a5xelte_emmc_probe(void)
++{
++	lck_mtx_lock(&a5xelte_emmc_lock);
++	if (emmc_map_and_init() == 0) {
++		(void)emmc_find_root_partition();
++	}
++	lck_mtx_unlock(&a5xelte_emmc_lock);
++}
++
++static int emmc_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p) { return 0; }
++static int emmc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p) { return 0; }
++
++static void
++emmc_strategy(struct buf *bp)
++{
++	uint32_t count = buf_count(bp);
++	uint64_t byte_off = (uint64_t)buf_blkno(bp) * emmc_secsize;
++	int is_write = !(buf_flags(bp) & B_READ);
++	int error = 0;
++
++	if (is_write && !emmc_writable) {
++		buf_seterror(bp, EROFS);
++		buf_biodone(bp);
++		return;
++	}
++	if (byte_off + count > emmc_nsectors * 512ULL) {
++		buf_seterror(bp, EINVAL);
++		buf_biodone(bp);
++		return;
++	}
++	vm_offset_t vaddr = 0;
++	if (buf_map(bp, (caddr_t *)&vaddr) != 0) {
++		buf_seterror(bp, EIO);
++		buf_biodone(bp);
++		return;
++	}
++	lck_mtx_lock(&a5xelte_emmc_lock);
++	uint32_t n = 0;
++	while (n < count) {
++		uint64_t cur = byte_off + n;
++		uint32_t lba = (uint32_t)(emmc_first_lba + cur / 512u);
++		uint32_t skip = (uint32_t)(cur % 512u);
++		uint32_t take = MIN(512u - skip, count - n);
++		if (is_write) {
++			if (skip != 0 || take != 512u) {
++				error = sdhci_read_sector(lba, emmc_bounce);
++				if (error) break;
++			}
++			memcpy(emmc_bounce + skip, (const void *)(vaddr + n), take);
++			error = sdhci_write_sector(lba, emmc_bounce);
++			if (error) break;
++		} else {
++			error = sdhci_read_sector(lba, emmc_bounce);
++			if (error) break;
++			memcpy((void *)(vaddr + n), emmc_bounce + skip, take);
++		}
++		n += take;
++		buf_setresid(bp, count - n);
++	}
++	lck_mtx_unlock(&a5xelte_emmc_lock);
++	buf_unmap(bp);
++	if (error) buf_seterror(bp, error);
++	buf_biodone(bp);
++}
++
++static int
++emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*(uint32_t *)data = emmc_secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE: {
++		uint32_t req = *(uint32_t *)data;
++		if (req < 512 || req > 4096 || (req & (req - 1))) return EINVAL;
++		emmc_secsize = req;
++		return 0;
++	}
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*(uint32_t *)data = 512;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*(uint64_t *)data = emmc_nsectors * 512ULL / emmc_secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*(uint32_t *)data = emmc_writable ? 1 : 0;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*(uint64_t *)data = 1;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*(uint64_t *)data = emmc_writable ? 1 : 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*(uint64_t *)data = 1;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++emmc_psize(__unused dev_t dev)
++{
++	return emmc_ready ? (int)MIN(emmc_nsectors * 512ULL / emmc_secsize, (uint64_t)INT_MAX) : -1;
++}
++
++static int
++emmc_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(emmc_strategy, NULL, dev, B_READ, minphys, uio, (int)emmc_secsize);
++}
++
++static int
++emmc_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!emmc_writable) return EROFS;
++	return physio(emmc_strategy, NULL, dev, B_WRITE, minphys, uio, (int)emmc_secsize);
++}
++
++static const struct bdevsw emmc_bdevsw = {
++	.d_open = emmc_open, .d_close = emmc_close, .d_strategy = emmc_strategy,
++	.d_ioctl = emmc_ioctl, .d_dump = eno_dump, .d_psize = emmc_psize,
++	.d_type = D_DISK,
++};
++
++static const struct cdevsw emmc_cdevsw = {
++	.d_open = emmc_open, .d_close = emmc_close, .d_read = emmc_read,
++	.d_write = emmc_write, .d_ioctl = emmc_ioctl, .d_stop = eno_stop,
++	.d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc, .d_type = D_DISK,
++};
++
++int
++a5xelte_emmc_rootdev(dev_t *dev)
++{
++	if (!emmc_ready) {
++		lck_mtx_lock(&a5xelte_emmc_lock);
++		int err = emmc_map_and_init();
++		if (!err) err = emmc_find_root_partition();
++		lck_mtx_unlock(&a5xelte_emmc_lock);
++		if (err) return err;
++		int bmajor = bdevsw_add(-1, &emmc_bdevsw);
++		if (bmajor < 0) return ENXIO;
++		int cmajor = cdevsw_add_with_bdev(-1, &emmc_cdevsw, bmajor);
++		if (cmajor < 0) return ENXIO;
++		emmc_bdev = makedev(bmajor, 0);
++		devfs_make_node(emmc_bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
++		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++		emmc_ready = true;
++		printf("PINE eMMC: /dev/emmcroot0 ready (%s, %s)\n",
++		    emmc_partition_name, emmc_writable ? "RW" : "RO");
++	}
++	*dev = emmc_bdev;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_A5XELTE */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index e6c74aa..297c1ad 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -67,6 +67,9 @@ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+ extern void di_root_ramfile(IORegistryEntry * entry);
+ extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize);
+ extern boolean_t cpuid_vmm_present(void);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++extern void a5xelte_emmc_probe(void);
++#endif
+ 
+ #define ROUNDUP(a, b) (((a) + ((b) - 1)) & (~((b) - 1)))
+ 
+@@ -766,6 +769,28 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	{
++	uint32_t emmcprobe = 0;
++	PE_parse_boot_argn("emmcprobe", &emmcprobe, sizeof(emmcprobe));
++	if (emmcprobe == 1) {
++		a5xelte_emmc_probe();
++	}
++	}
++	if (strcmp(rdBootVar, "emmcroot0") == 0) {
++		extern int a5xelte_emmc_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int emmc_error = a5xelte_emmc_rootdev(root);
++		if (emmc_error) {
++			panic("IOFindBSDRoot: A5XELTE eMMC root unavailable: %d", emmc_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
