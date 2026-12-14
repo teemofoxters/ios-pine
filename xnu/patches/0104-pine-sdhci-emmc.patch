@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..f1b2c3d
 --- /dev/null
 +++ b/bsd/dev/a5xelte_emmc.c
-@@ -0,0 +1,465 @@
+@@ -0,0 +1,495 @@
 +/*
 + * Xiaomi Redmi 7A (pine, SDM439) Qualcomm MSM SDHCI eMMC block driver
 + * + ramoops (0x9ff00000) persistent console logger.
