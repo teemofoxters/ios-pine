@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..f1b2c3d
 --- /dev/null
 +++ b/bsd/dev/a5xelte_emmc.c
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,498 @@
 +/*
 + * Xiaomi Redmi 7A (pine, SDM439) Qualcomm MSM SDHCI eMMC block driver
 + * + ramoops (0x9ff00000) persistent console logger.
@@ -140,7 +140,11 @@ index 0000000..f1b2c3d
 +		uint32_t st = rd32(hc_regs, 0x30);
 +		if (st & 0x8001u) {
 +			wr32(hc_regs, 0x30, st);
-+			if (st & 0x8000u) return EIO;
++			if (st & 0x8000u) {
++				wr8(hc_regs, 0x2f, 0x06); /* SW_RESET_CMD|DAT */
++				delay(100);
++				return EIO;
++			}
 +			if (resp0) *resp0 = rd32(hc_regs, 0x10);
 +			return 0;
 +		}
@@ -232,6 +236,13 @@ index 0000000..f1b2c3d
 +	wr32(gcc_regs, 0x18, rd32(gcc_regs, 0x18) | 1u);
 +	wr32(gcc_regs, 0x1c, rd32(gcc_regs, 0x1c) | 1u);
 +	delay(100);
++	/* Fast path: if pine-shim already brought up SDHCI, keep it running */
++	if ((rd32(core_regs, 0x78) & 1u) && sdhci_read_sector(1, emmc_bounce) == 0 &&
++	    ((uint32_t *)emmc_bounce)[0] == 0x20494645u) {
++		emmc_hw_ready = true;
++		printf("PINE eMMC: SDHCI warm handoff from pine-shim OK\n");
++		return 0;
++	}
 +
 +	/* Reset MCI core & enable SDHCI HC mode */
 +	wr32(core_regs, 0x00, rd32(core_regs, 0x00) | (1u << 7));
@@ -265,18 +276,18 @@ index 0000000..f1b2c3d
 +	uint32_t r = 0;
 +	int err = sdhci_cmd((0u << 8) | 0x00u, 0, &r);
 +	if (err) { printf("PINE eMMC: CMD0 err=%d\n", err); return err; }
-+	delay(2000);
++	delay(10000);
 +
 +	for (int tries = 0; tries < 200; tries++) {
++		r = 0;
 +		err = sdhci_cmd((1u << 8) | 0x02u, 0x40ff8080u, &r);
-+		if (err) return err;
-+		if (r & 0x80000000u) break;
-+		delay(5000);
++		if (err == 0 && (r & 0x80000000u)) break;
++		delay(10000);
 +	}
-+	if (!(r & 0x80000000u)) { printf("PINE eMMC: CMD1 timeout ocr=0x%x\n", r); return ETIMEDOUT; }
-+	if ((err = sdhci_cmd((2u << 8) | 0x09u, 0, &r)) != 0) return err;
-+	if ((err = sdhci_cmd((3u << 8) | 0x1au, 1u << 16, &r)) != 0) return err;
-+	if ((err = sdhci_cmd((7u << 8) | 0x1bu, 1u << 16, &r)) != 0) return err;
++	if (err || !(r & 0x80000000u)) { printf("PINE eMMC: CMD1 err=%d ocr=0x%x\n", err, r); return err ? err : ETIMEDOUT; }
++	if ((err = sdhci_cmd((2u << 8) | 0x09u, 0, &r)) != 0) { printf("PINE eMMC: CMD2 err=%d\n", err); return err; }
++	if ((err = sdhci_cmd((3u << 8) | 0x1au, 1u << 16, &r)) != 0) { printf("PINE eMMC: CMD3 err=%d\n", err); return err; }
++	if ((err = sdhci_cmd((7u << 8) | 0x1bu, 1u << 16, &r)) != 0) { printf("PINE eMMC: CMD7 err=%d\n", err); return err; }
 +
 +	/* Stay in Stage-1c-verified 1-bit 19.2 MHz SDR mode (8-bit CMD6 caused EIO) */
 +	sdhci_set_clock(0); /* 19.2 MHz */
