@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..f1b2c3d
 --- /dev/null
 +++ b/bsd/dev/a5xelte_emmc.c
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,487 @@
 +/*
 + * Xiaomi Redmi 7A (pine, SDM439) Qualcomm MSM SDHCI eMMC block driver
 + * + ramoops (0x9ff00000) persistent console logger.
@@ -278,18 +278,10 @@ index 0000000..f1b2c3d
 +	if ((err = sdhci_cmd((3u << 8) | 0x1au, 1u << 16, &r)) != 0) return err;
 +	if ((err = sdhci_cmd((7u << 8) | 0x1bu, 1u << 16, &r)) != 0) return err;
 +
-+	/* Upgrade to 8-bit bus width (EXT_CSD[183]=2) and 19.2 MHz SDR */
-+	if (sdhci_cmd((6u << 8) | 0x1bu, 0x03b70200u, &r) == 0) {
-+		for (int i = 0; i < 10000; i++) {
-+			if (sdhci_cmd((13u << 8) | 0x1au, 1u << 16, &r) == 0 && ((r >> 9) & 0xf) == 4)
-+				break;
-+			delay(100);
-+		}
-+		wr8(hc_regs, 0x28, 0x20); /* 8-bit bus width */
-+	}
++	/* Stay in Stage-1c-verified 1-bit 19.2 MHz SDR mode (8-bit CMD6 caused EIO) */
 +	sdhci_set_clock(0); /* 19.2 MHz */
 +	emmc_hw_ready = true;
-+	printf("PINE eMMC: SDHCI initialized (8-bit 19.2 MHz)\n");
++	printf("PINE eMMC: SDHCI initialized (1-bit 19.2 MHz)\n");
 +	return 0;
 +}
 +
