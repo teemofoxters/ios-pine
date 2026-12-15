@@ -1,0 +1,454 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index a148608..184a135 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -179,4 +179,111 @@ sweet_keys_init(void)
+ 		printf("SWEET KEYS: kernel_thread_start failed %d\n", kr);
+ 	}
+ }
+-#endif /* ARM64_BOARD_CONFIG_SWEET */
++
++#elif defined(ARM64_BOARD_CONFIG_A5XELTE)
++/*
++ * Xiaomi Redmi 7A (pine, SDM439) polled hardware buttons:
++ *  - Power:       PM8953 (SID 0) PON RT_STS (0x0810) bit 0 (KPDPWR_N) via SPMI v2 observer
++ *  - Volume Down: PM8953 (SID 0) PON RT_STS (0x0810) bit 1 (RESIN_N)
++ *  - Volume Up:   TLMM GPIO 91 (0x0105b000), active low
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void sweet_hid_key(int key, int down);
++void sweet_keys_init(void);
++
++#define PINE_SPMI_CORE_PA  0x0200f000ULL
++#define PINE_SPMI_OBS_PA   0x02c00000ULL
++#define PINE_TLMM_PA       0x01000000ULL
++#define PINE_GPIO_VOLUP    91u
++#define PINE_PON_PPID      0x008u   /* SID 0, periph 0x08 (PON) */
++#define PINE_PON_RT_OFF    0x10u
++
++static vm_offset_t pk_core, pk_obs, pk_volup;
++static uint16_t pk_pon_apid = 0xffffu;
++static bool pk_started;
++static int pk_chan;
++
++static inline uint32_t pk_rd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline void pk_wr(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
++
++static bool
++pk_spmi_read1(uint8_t *out)
++{
++	if (!pk_obs || pk_pon_apid == 0xffffu) return false;
++	uint32_t cmd = (1u << 27) | ((uint32_t)PINE_PON_RT_OFF << 4); /* EXT_READL, 1 byte */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	pk_wr(pk_obs, 0, cmd);
++	for (int i = 0; i < 1000; i++) {
++		uint32_t st = pk_rd(pk_obs, 0x08);
++		if (st & 1u) {
++			if (st & 0xfe00u) return false;
++			*out = (uint8_t)(pk_rd(pk_obs, 0x10) & 0xffu);
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++pk_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	int last_pwr = 0, last_vdn = 0, last_vup = 0;
++	for (;;) {
++		uint8_t pon = 0;
++		if (pk_spmi_read1(&pon)) {
++			int pwr = (pon & 0x01u) ? 1 : 0;
++			int vdn = (pon & 0x02u) ? 1 : 0;
++			if (pwr != last_pwr) { last_pwr = pwr; sweet_hid_key(0, pwr); }
++			if (vdn != last_vdn) { last_vdn = vdn; sweet_hid_key(2, vdn); }
++		}
++		if (pk_volup) {
++			int vup = (pk_rd(pk_volup, 4) & 1u) ? 0 : 1; /* active low */
++			if (vup != last_vup) { last_vup = vup; sweet_hid_key(1, vup); }
++		}
++		uint64_t dl;
++		clock_interval_to_deadline(20, 1000 * 1000, &dl);
++		assert_wait_deadline(&pk_chan, THREAD_UNINT, dl);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++void
++sweet_keys_init(void)
++{
++	if (pk_started) return;
++	uint32_t en = 1;
++	if (PE_parse_boot_argn("sweetkeys", &en, sizeof(en)) && en == 0) return;
++	pk_started = true;
++
++	pk_core = ml_io_map(PINE_SPMI_CORE_PA, 0x1000);
++	pk_volup = ml_io_map(PINE_TLMM_PA + (uint64_t)PINE_GPIO_VOLUP * 0x1000ULL, 0x1000);
++	if (pk_volup) {
++		uint32_t cfg = pk_rd(pk_volup, 0);
++		if ((cfg & 3u) == 0) pk_wr(pk_volup, 0, cfg | 3u); /* pull-up */
++	}
++	if (pk_core) {
++		for (uint32_t i = 0; i < 256u; i++) {
++			uint32_t m = pk_rd(pk_core, 0x800u + 4u * i);
++			if (m != 0 && ((m >> 8) & 0xfffu) == PINE_PON_PPID) {
++				pk_pon_apid = (uint16_t)i;
++				break;
++			}
++		}
++		if (pk_pon_apid != 0xffffu) {
++			pk_obs = ml_io_map(PINE_SPMI_OBS_PA + (uint64_t)pk_pon_apid * 0x8000ULL, 0x1000);
++		}
++	}
++	printf("PINE KEYS: volup=GPIO%u pon_apid=%u\n", PINE_GPIO_VOLUP, (unsigned)pk_pon_apid);
++	thread_t th;
++	if (kernel_thread_start(pk_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET || ARM64_BOARD_CONFIG_A5XELTE */
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 03defe6..2688e62 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -657,4 +657,245 @@ sweet_touch_init(void)
+ 		printf("SWEET TOUCH: kernel_thread_start failed %d\n", kr);
+ 	}
+ }
+-#endif /* ARM64_BOARD_CONFIG_SWEET */
++
++#elif defined(ARM64_BOARD_CONFIG_A5XELTE)
++/*
++ * Xiaomi Redmi 7A (pine, SDM439) FocalTech (0x38) multitouch driver
++ * over Qualcomm BLSP1 QUP3 I2C (0x078b7000, GPIO 10/11 func=3).
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void delay(int usec);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++void sweet_touch_init(void);
++
++#define PT_GCC_VOTE_PA  0x01845000ULL /* +0x04: APCS_CLOCK_BRANCH_ENA_VOTE (BIT 10 = BLSP1_AHB) */
++#define PT_GCC_QUP3_PA  0x01804000ULL /* +0x00: CMD_RCGR, +0x04: CFG_RCGR, +0x20: CBCR */
++#define PT_QUP3_PA      0x078b7000ULL
++#define PT_TLMM_PA      0x01000000ULL
++#define PT_SDA_GPIO     10u
++#define PT_SCL_GPIO     11u
++#define PT_RST_GPIO     64u
++#define PT_IRQ_GPIO     65u
++#define PT_FTS_ADDR     0x38u
++
++#define QUP_CONFIG          0x000u
++#define QUP_STATE           0x004u
++#define QUP_IO_MODE         0x008u
++#define QUP_SW_RESET        0x00cu
++#define QUP_OPERATIONAL     0x018u
++#define QUP_ERROR_FLAGS     0x01cu
++#define QUP_ERROR_FLAGS_EN  0x020u
++#define QUP_MX_OUTPUT_CNT   0x100u
++#define QUP_OUT_FIFO        0x110u
++#define QUP_MX_WRITE_CNT    0x150u
++#define QUP_MX_INPUT_CNT    0x200u
++#define QUP_MX_READ_CNT     0x208u
++#define QUP_IN_FIFO         0x218u
++#define QUP_I2C_CLK_CTL     0x400u
++#define QUP_I2C_STATUS      0x404u
++#define QUP_I2C_MASTER_GEN  0x408u
++
++#define QUP_STATE_RESET     0u
++#define QUP_STATE_RUN       1u
++#define QUP_STATE_PAUSE     3u
++#define QUP_STATE_VALID     (1u << 2)
++#define QUP_IN_NOT_EMPTY    (1u << 5)
++#define QUP_OUT_SVC         (1u << 8)
++#define QUP_IN_SVC          (1u << 9)
++#define QUP_MX_OUTPUT_DONE  (1u << 10)
++#define QUP_NO_INPUT        (1u << 7)
++#define QUP_MINI_CORE       (2u << 8)
++#define QUP_N_VAL           15u
++#define QUP_REPACK_EN       (3u << 14)
++#define QUP_TAG_START       (1u << 8)
++#define QUP_TAG_DATA        (2u << 8)
++#define QUP_TAG_STOP        (3u << 8)
++#define QUP_TAG_REC         (4u << 8)
++#define QUP_BUS_ERRORS      0x38000fcu
++#define QUP_ERRORS          0x7cu
++/* 400 kHz from 19.2 MHz: fs_div = 28, hs_div = 3, 33/66 duty */
++#define QUP_CLK_400K        ((14u << 16) | (3u << 8) | 28u)
++
++static vm_offset_t pt_qup, pt_rst, pt_irq;
++static bool pt_started;
++static int pt_chan;
++
++static inline uint32_t pt_rd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline void pt_wr(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
++
++static int
++pt_set_state(uint32_t state)
++{
++	for (int i = 0; i < 10000; i++) {
++		if (pt_rd(pt_qup, QUP_STATE) & QUP_STATE_VALID) break;
++		delay(1);
++	}
++	pt_wr(pt_qup, QUP_STATE, state);
++	for (int i = 0; i < 10000; i++) {
++		uint32_t v = pt_rd(pt_qup, QUP_STATE);
++		if ((v & QUP_STATE_VALID) && (v & 3u) == state) return 0;
++		delay(1);
++	}
++	return -1;
++}
++
++static int
++pt_qup_xfer(bool rd, uint8_t reg, uint8_t *buf, unsigned len)
++{
++	pt_wr(pt_qup, QUP_SW_RESET, 1);
++	delay(5);
++	if (pt_set_state(QUP_STATE_RESET) != 0) return -1;
++	pt_wr(pt_qup, QUP_ERROR_FLAGS, QUP_ERRORS);
++	pt_wr(pt_qup, QUP_I2C_STATUS, QUP_BUS_ERRORS);
++	pt_wr(pt_qup, QUP_MX_WRITE_CNT, 2u);
++	pt_wr(pt_qup, QUP_MX_OUTPUT_CNT, 2u);
++	if (rd) {
++		pt_wr(pt_qup, QUP_MX_INPUT_CNT, len);
++		pt_wr(pt_qup, QUP_MX_READ_CNT, len);
++	}
++	pt_wr(pt_qup, QUP_CONFIG, QUP_MINI_CORE | QUP_N_VAL | (rd ? 0u : QUP_NO_INPUT));
++	pt_wr(pt_qup, QUP_IO_MODE, QUP_REPACK_EN);
++	if (pt_set_state(QUP_STATE_RUN) != 0) return -2;
++	pt_wr(pt_qup, QUP_I2C_CLK_CTL, QUP_CLK_400K);
++	if (pt_set_state(QUP_STATE_PAUSE) != 0) return -3;
++
++	uint32_t a8 = ((uint32_t)PT_FTS_ADDR << 1) | (rd ? 1u : 0u);
++	if (rd) {
++		pt_wr(pt_qup, QUP_OUT_FIFO, ((QUP_TAG_REC | len) << 16) | QUP_TAG_START | a8);
++	} else {
++		pt_wr(pt_qup, QUP_OUT_FIFO, ((QUP_TAG_STOP | (uint32_t)reg) << 16) | QUP_TAG_START | a8);
++	}
++	if (pt_set_state(QUP_STATE_RUN) != 0) return -4;
++
++	unsigned got = 0;
++	for (int i = 0; i < 20000; i++) {
++		uint32_t bus = pt_rd(pt_qup, QUP_I2C_STATUS) & QUP_BUS_ERRORS;
++		uint32_t qerr = pt_rd(pt_qup, QUP_ERROR_FLAGS) & QUP_ERRORS;
++		uint32_t op = pt_rd(pt_qup, QUP_OPERATIONAL);
++		if (bus || qerr) {
++			pt_wr(pt_qup, QUP_ERROR_FLAGS, qerr);
++			pt_wr(pt_qup, QUP_I2C_STATUS, bus);
++			return (bus & (1u << 3)) ? -5 : -6;
++		}
++		if (op & (QUP_OUT_SVC | QUP_IN_SVC)) {
++			pt_wr(pt_qup, QUP_OPERATIONAL, op & (QUP_OUT_SVC | QUP_IN_SVC));
++		}
++		if (rd) {
++			while (got < len && (pt_rd(pt_qup, QUP_OPERATIONAL) & QUP_IN_NOT_EMPTY)) {
++				uint32_t w = pt_rd(pt_qup, QUP_IN_FIFO);
++				buf[got++] = (uint8_t)(w & 0xffu);
++				if (got < len) {
++					buf[got++] = (uint8_t)((w >> 16) & 0xffu);
++				}
++			}
++			if (got == len) return 0;
++		} else if (op & QUP_MX_OUTPUT_DONE) {
++			return 0;
++		}
++		delay(1);
++	}
++	return -7;
++}
++
++static int
++pt_i2c_read_regs(uint8_t reg, uint8_t *buf, int len)
++{
++	int rc = pt_qup_xfer(false, reg, NULL, 1);
++	if (rc != 0) return rc;
++	return pt_qup_xfer(true, 0, buf, (unsigned)len);
++}
++
++static void
++pt_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint8_t chip_id = 0;
++	int rc = pt_i2c_read_regs(0xa3, &chip_id, 1);
++	if (rc != 0 && pt_rst) {
++		/* Pulse reset GPIO 64 low 10ms -> high 150ms */
++		pt_wr(pt_rst, 0, (1u << 9)); /* output */
++		pt_wr(pt_rst, 4, 0);
++		delay(10000);
++		pt_wr(pt_rst, 4, (1u << 1));
++		delay(150000);
++		rc = pt_i2c_read_regs(0xa3, &chip_id, 1);
++	}
++	printf("PINE TOUCH: FocalTech@0x38 probe rc=%d chip_id=0x%02x\n", rc, chip_id);
++	if (rc != 0) return;
++
++	bool active[10] = { 0 };
++	uint8_t raw[32];
++	for (;;) {
++		if (pt_i2c_read_regs(0x02, raw, 31) == 0) {
++			int td = raw[0] & 0x0f;
++			bool seen[10] = { 0 };
++			if (td <= 5) {
++				for (int i = 0; i < td; i++) {
++					const uint8_t *p = raw + 1 + i * 6;
++					int ev = (p[0] >> 6) & 3;
++					int x = ((p[0] & 0x0f) << 8) | p[1];
++					int id = (p[2] >> 4) & 0x0f;
++					int y = ((p[2] & 0x0f) << 8) | p[3];
++					if (id < 10 && (ev == 0 || ev == 2)) {
++						seen[id] = true;
++						active[id] = true;
++						sweet_hid_touch(id, 1, x, y);
++					}
++				}
++			}
++			for (int id = 0; id < 10; id++) {
++				if (active[id] && !seen[id]) {
++					active[id] = false;
++					sweet_hid_touch(id, 0, 0, 0);
++				}
++			}
++		}
++		uint64_t dl;
++		clock_interval_to_deadline(16, 1000 * 1000, &dl);
++		assert_wait_deadline(&pt_chan, THREAD_UNINT, dl);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++void
++sweet_touch_init(void)
++{
++	if (pt_started) return;
++	uint32_t en = 1;
++	if (PE_parse_boot_argn("sweettouch", &en, sizeof(en)) && en == 0) return;
++	pt_started = true;
++
++	vm_offset_t vote = ml_io_map(PT_GCC_VOTE_PA, 0x1000);
++	vm_offset_t qup_clk = ml_io_map(PT_GCC_QUP3_PA, 0x1000);
++	vm_offset_t sda = ml_io_map(PT_TLMM_PA + (uint64_t)PT_SDA_GPIO * 0x1000ULL, 0x1000);
++	vm_offset_t scl = ml_io_map(PT_TLMM_PA + (uint64_t)PT_SCL_GPIO * 0x1000ULL, 0x1000);
++	pt_rst = ml_io_map(PT_TLMM_PA + (uint64_t)PT_RST_GPIO * 0x1000ULL, 0x1000);
++	pt_irq = ml_io_map(PT_TLMM_PA + (uint64_t)PT_IRQ_GPIO * 0x1000ULL, 0x1000);
++	pt_qup = ml_io_map(PT_QUP3_PA, 0x1000);
++	if (!vote || !qup_clk || !pt_qup) {
++		printf("PINE TOUCH: ml_io_map failed\n");
++		return;
++	}
++	/* Enable BLSP1 AHB (BIT 10) & QUP3 I2C apps clock (XO 19.2 MHz) */
++	pt_wr(vote, 0x04, pt_rd(vote, 0x04) | (1u << 10));
++	pt_wr(qup_clk, 0x04, 0); /* CFG_RCGR = XO */
++	pt_wr(qup_clk, 0x00, 1); /* CMD_RCGR UPDATE */
++	for (int i = 0; i < 1000 && (pt_rd(qup_clk, 0x00) & 1u); i++) delay(1);
++	pt_wr(qup_clk, 0x20, pt_rd(qup_clk, 0x20) | 1u); /* CBCR enable */
++	delay(100);
++	/* Mux GPIO 10 & 11 to blsp_i2c3 (func=3, no pull, 2mA drive) */
++	if (sda) pt_wr(sda, 0, (3u << 2));
++	if (scl) pt_wr(scl, 0, (3u << 2));
++
++	thread_t th;
++	if (kernel_thread_start(pt_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET || ARM64_BOARD_CONFIG_A5XELTE */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 27bc49d..3b5bafe 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -30,6 +30,10 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++extern "C" void sweet_keys_init(void);
++extern "C" void sweet_touch_init(void);
++#endif
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -393,6 +397,9 @@ SweetHIDButtons::start(IOService *provider)
+ 	gSweetButtons = this;
+ 	registerService();
+ 	IOLog("SWEET HID: buttons registered (test every %u s)\n", fTestSecs);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	sweet_keys_init();
++#endif
+ 	return true;
+ }
+ 
+@@ -445,6 +452,9 @@ SweetHIDTouch::start(IOService *provider)
+ 	gSweetTouch = this;
+ 	registerService();
+ 	IOLog("SWEET HID: touch registered\n");
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	sweet_touch_init();
++#endif
+ 	return true;
+ }
+ 
+@@ -458,6 +468,22 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	x = x < 0 ? 0 : (x > 719 ? 719 : x);
++	y = y < 0 ? 0 : (y > 1439 ? 1439 : y);
++
++	IOLockLock(fLock);
++	bool was = fDown[finger];
++	IOFixed nx = (IOFixed)(((int64_t)x << 16) / 720);
++	IOFixed ny = (IOFixed)(((int64_t)y << 16) / 1440);
++	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
++	if (was == down && !moved) {
++		IOLockUnlock(fLock);
++		return;
++	}
++	if (!was && down) {
++		fEdge[finger] = x < 48 || x > 719 - 48 || y < 48 || y > 1439 - 48;
++#else
+ 	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+ 	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
+ 
+@@ -474,6 +500,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (!was && down) {
+ 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+ 		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++#endif
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index f35a98d..9987f5a 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -79,7 +79,6 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = 'sweet,display';"
+ #endif
+     "   },"
+-#if !defined(ARM64_BOARD_CONFIG_A5XELTE)
+     "   {"
+     "     'IOClass'         = SweetHIDButtons;"
+     "     'IOProviderClass' = IOResources;"
+@@ -90,6 +89,7 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetHIDTouch;"
+     "   },"
++#if !defined(ARM64_BOARD_CONFIG_A5XELTE)
+     "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"

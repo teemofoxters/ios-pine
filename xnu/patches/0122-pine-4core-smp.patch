@@ -1,0 +1,138 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 6996772..392da85 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -22,6 +22,7 @@ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+ #if defined(A5XELTE)
+ extern "C" void a5xelte_send_self_ipi(void);
++extern "C" void a5xelte_send_ipi(unsigned int logical);
+ #define CPU_PORT_NAME "A5XELTE"
+ #else
+ #define CPU_PORT_NAME "SWEET"
+@@ -80,8 +81,8 @@ SweetCPU::start(IOService *provider)
+ 		return false;
+ 	}
+ #if defined(A5XELTE)
+-	/* Only CPU0 is described and tested for the Exynos7580 port. */
+-	if (cpu->phys_id != 0 || topology->num_cpus != 1) {
++	/* pine: Cluster 1 Cortex-A53 cores MPIDR 0x100..0x103 via PSCI CPU_ON. */
++	if (cpu->phys_id != 0x100u + cpu->cpu_id || topology->num_cpus > SWEET_SMP_MAX_CPUS) {
+ 		panic(CPU_PORT_NAME " CPU: unsupported topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+ 	}
+@@ -218,6 +219,13 @@ SweetCPU::initCPU(bool boot)
+ 	 * Waiting here with DAIF.I set would deadlock every secondary. */
+ 	signalCPU(this);
+ 	setCPUState(kIOCPUStateRunning);
++#if defined(A5XELTE)
++	if (getCPUNumber() != 0) {
++		boolean_t old_irq = ml_set_interrupts_enabled(TRUE);
++		__builtin_arm_isb(ISB_SY);
++		ml_set_interrupts_enabled(old_irq);
++	}
++#endif
+ 	kprintf(CPU_PORT_NAME " CPU: cpu=%u entered initCPU mpidr=0x%llx EL%llu IRQs=%u\n",
+ 	    getCPUNumber(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL,
+ 	    __builtin_arm_rsr64("CurrentEL") >> 2, ml_get_interrupts_enabled());
+@@ -228,10 +236,11 @@ void
+ SweetCPU::signalCPU(IOCPU *target)
+ {
+ #if defined(A5XELTE)
+-	if (target != this) {
+-		panic("a5xelte: secondary CPU signalling is not enabled");
++	if (target == this) {
++		a5xelte_send_self_ipi();
++	} else {
++		a5xelte_send_ipi(target->getCPUNumber());
+ 	}
+-	a5xelte_send_self_ipi();
+ #else
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	unsigned int logical = target->getCPUNumber();
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 8009eb2..8771ec2 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -310,7 +310,9 @@ LEXT(sweet_secondary_entry)
+ 	mrs		x1, ICC_SRE_EL2
+ 	orr		x1, x1, #1
+ 	orr		x1, x1, #8
++#if !defined(A5XELTE)
+ 	msr		ICC_SRE_EL2, x1
++#endif
+ 	/* Known Armv8 SCTLR RES1 bits, M/C/I off, little endian. */
+ 	MOV64	x1, 0x30d00800
+ 	msr		SCTLR_EL1, x1
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index bcc2c2f..dca73c2 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -259,24 +259,43 @@ a5xelte_send_self_ipi(void)
+ 	a5_gic_write32(a5_gicd_base, 0xf00, (2U << 24) | 1U);
+ }
+ 
++static uint8_t a5_gic_cpu_masks[SWEET_SMP_MAX_CPUS];
++
++void
++a5xelte_send_ipi(unsigned int logical)
++{
++	if (logical >= SWEET_SMP_MAX_CPUS || a5_gic_cpu_masks[logical] == 0) {
++		panic("pine: GICv2 target CPU%u unavailable", logical);
++	}
++	__builtin_arm_dsb(DSB_ISHST);
++	a5_gic_write32(a5_gicd_base, 0xf00, ((uint32_t)a5_gic_cpu_masks[logical] << 16) | 1U);
++}
++
+ void
+ pe_init_fiq(void)
+ {
+-	DTEntry entry;
+-	const void *reg;
+-	unsigned int size;
+-	if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
+-	    SecureDTGetProperty(entry, "reg", &reg, &size) != kSuccess ||
+-	    size < 4 * sizeof(uint64_t)) {
+-		panic("a5xelte: missing GICv2 reg in ADT");
++	if (!a5_gicd_base) {
++		DTEntry entry;
++		const void *reg;
++		unsigned int size;
++		if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
++		    SecureDTGetProperty(entry, "reg", &reg, &size) != kSuccess ||
++		    size < 4 * sizeof(uint64_t)) {
++			panic("a5xelte: missing GICv2 reg in ADT");
++		}
++		const uint64_t *r = reg;
++		vm_offset_t soc = pe_arm_get_soc_base_phys();
++		a5_gicd_base = ml_io_map(soc + r[0], r[1]);
++		a5_gicc_base = ml_io_map(soc + r[2], r[3]);
+ 	}
+-	const uint64_t *r = reg;
+-	vm_offset_t soc = pe_arm_get_soc_base_phys();
+-	a5_gicd_base = ml_io_map(soc + r[0], r[1]);
+-	a5_gicc_base = ml_io_map(soc + r[2], r[3]);
+ 	if (!a5_gicd_base || !a5_gicc_base) {
+ 		panic("a5xelte: cannot map GICv2");
+ 	}
++	unsigned int logical = ml_get_cpu_number_local();
++	uint8_t mask = a5_gic_read32(a5_gicd_base, 0x800) & 0xff;
++	if (logical < SWEET_SMP_MAX_CPUS && mask != 0) {
++		a5_gic_cpu_masks[logical] = mask;
++	}
+ 	/* INTID 27 is the virtual timer PPI; SGI 1 is the local self signal. */
+ 	a5_gic_write32(a5_gicd_base, 0x080,
+ 	    a5_gic_read32(a5_gicd_base, 0x080) | (1U << 20) | (1U << 1));
+diff --git a/pexpert/pexpert/arm64/A5XELTE.h b/pexpert/pexpert/arm64/A5XELTE.h
+index 2e51fac..5b16a94 100644
+--- a/pexpert/pexpert/arm64/A5XELTE.h
++++ b/pexpert/pexpert/arm64/A5XELTE.h
+@@ -8,7 +8,7 @@
+ #define A5XELTE                       1
+ /* Reuse donor's SoC-neutral early services until their guards are renamed. */
+ #define SWEET                         1
+-#define SWEET_SMP_MAX_CPUS            1
++#define SWEET_SMP_MAX_CPUS            4
+ 
+ #define ARM_ARCH_TIMER
+ #define __ARM_ARCH__                  8

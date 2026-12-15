@@ -1,0 +1,114 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7c2e65e..b8a659c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -177,14 +177,18 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-#if !defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+ 	}
+-#endif
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	/* pine scales the full 1125x2436 iPhone X canvas onto its 720x1440 panel. */
++	fOffX = 0;
++	fOffY = 0;
++#else
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++#endif
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -387,6 +391,62 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (h > (int32_t)s->height - sy) {
+ 			h = (int32_t)s->height - sy;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		if (w > (int32_t)fLogicalW - dx) w = (int32_t)fLogicalW - dx;
++		if (h > (int32_t)fLogicalH - dy) h = (int32_t)fLogicalH - dy;
++		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
++		    (uint64_t)(sx + w) * 4;
++		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
++		    s->memory == NULL || last > s->memory->getLength()) {
++			src = 0;
++		}
++		if (src != 0 && bpe == 4) {
++			static int rgb_mode = -1;
++			if (rgb_mode < 0) {
++				rgb_mode = 0; /* 0:BGR 1:RGB 2:GRB 3:GBR 4:BRG 5:RBG */
++				PE_parse_boot_argn("pinefb_rgb", &rgb_mode, sizeof(rgb_mode));
++			}
++			bool is_10bit = (s->pixelFormat == 0x77333072u || s->pixelFormat == 0x4c313052u ||
++			    s->pixelFormat == 0x52313042u || s->pixelFormat == 0x42303152u);
++			int32_t px0 = (int32_t)((int64_t)dx * fWidth / fLogicalW);
++			int32_t py0 = (int32_t)((int64_t)dy * fHeight / fLogicalH);
++			int32_t px1 = (int32_t)((int64_t)(dx + w) * fWidth / fLogicalW);
++			int32_t py1 = (int32_t)((int64_t)(dy + h) * fHeight / fLogicalH);
++			if (px1 > (int32_t)fWidth) px1 = (int32_t)fWidth;
++			if (py1 > (int32_t)fHeight) py1 = (int32_t)fHeight;
++			for (int32_t py = py0; py < py1; py++) {
++				int32_t ly = (int32_t)((int64_t)py * fLogicalH / fHeight) - dy;
++				if (ly < 0) ly = 0; else if (ly >= h) ly = h - 1;
++				const uint8_t *srow = (const uint8_t *)(src + s->offset +
++				    (uint64_t)(sy + ly) * s->bytesPerRow);
++				uint8_t *dp = (uint8_t *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 3);
++				for (int32_t px = px0; px < px1; px++) {
++					int32_t lx = (int32_t)((int64_t)px * fLogicalW / fWidth) - dx;
++					if (lx < 0) lx = 0; else if (lx >= w) lx = w - 1;
++					const uint8_t *sp = srow + (uint64_t)(sx + lx) * 4;
++					uint8_t r, g, b;
++					if (is_10bit) {
++						uint32_t v;
++						memcpy(&v, sp, 4);
++						r = (uint8_t)((v >> 22) & 0xffu);
++						g = (uint8_t)((v >> 12) & 0xffu);
++						b = (uint8_t)((v >> 2) & 0xffu);
++					} else {
++						b = sp[0]; g = sp[1]; r = sp[2];
++					}
++					switch (rgb_mode) {
++					case 1:  dp[0] = r; dp[1] = g; dp[2] = b; break;
++					case 2:  dp[0] = g; dp[1] = r; dp[2] = b; break;
++					case 3:  dp[0] = g; dp[1] = b; dp[2] = r; break;
++					case 4:  dp[0] = b; dp[1] = r; dp[2] = g; break;
++					case 5:  dp[0] = r; dp[1] = b; dp[2] = g; break;
++					default: dp[0] = b; dp[1] = g; dp[2] = r; break;
++					}
++					dp += 3;
++				}
++			}
++		}
++#else
+ 		if (w > (int32_t)fWidth - dx) {
+ 			w = (int32_t)fWidth - dx;
+ 		}
+@@ -401,21 +461,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+-				const uint8_t *sp = (const uint8_t *)(src + s->offset +
+-				    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
+-				if (fRowBytes == fWidth * 3) {
+-					uint8_t *dp = (uint8_t *)(fPixels +
+-					    (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 3);
+-					for (int32_t x = 0; x < w; x++) {
+-						dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+-						dp += 3; sp += 4;
+-					}
+-				} else {
+-					memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-					    sp, (size_t)w * 4);
+-				}
++				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
++				    (size_t)w * 4);
+ 			}
+ 		}
++#endif
+ 		s->release();
+ 	}
+ }
