@@ -1,0 +1,11 @@
+# Never commit Apple proprietary files (ADT, IPSW, root images) or build outputs
+research/
+pine-shim/out/
+**/__pycache__/
+*.img
+*.bin
+*.lz4
+*.simg
+*.adt
+*.ipsw
+.DS_Store

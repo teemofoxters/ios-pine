@@ -1,33 +1,83 @@
-# iOS 16 Port Log — Xiaomi Redmi 7A (`pine`, SDM439)
+# ios-pine — Native iOS 16 Port for Xiaomi Redmi 7A (`pine`, SDM439)
 
-## Device & Hardware Summary
+Native Apple XNU (4 KiB page, ARMv8.0 Cortex-A53) port booting **iOS 16.7.16** (`iPhone10,3` userland) on the **Xiaomi Redmi 7A** (`pine`, Qualcomm Snapdragon 439 / SDM439).
 
-- **Device:** Xiaomi Redmi 7A (`pine`, `PINE QRD`)
-- **SoC:** Qualcomm Snapdragon 439 (`SDM439` / `MSM8937` interposer)
-- **CPU:** 8× ARM Cortex-A53 r0p4 (`MIDR_EL1=0x410fd034`), ARMv8.0-A + AES/SHA1/SHA2/CRC32 (`ID_AA64ISAR0_EL1=0x11120`)
-  - Boot CPU MPIDR: `0x100` (Cluster 1: `0x100..0x103`, Cluster 0: `0x000..0x003`)
-  - Page granules (`ID_AA64MMFR0_EL1=0x1122`): **4 KiB and 64 KiB only** (no 16 KiB granule → requires 4 KiB XNU kernel)
-  - Architecture: ARMv8.0 (no LSE, no PAN; Cortex-A53 erratum 858921 requires trapping `CNTVCT`)
-- **RAM:** 2 GiB (`0x80000000..0x100000000`, ~1.86 GiB usable)
-- **Interrupt Controller:** Qualcomm QGIC2 (GICv2) at `GICD=0x0b000000`, `GICC=0x0b002000` (`GICD_TYPER=0x4ea`: 8 CPUs, 352 IRQs)
-- **Timer:** ARMv8 Generic Timer at `19.2 MHz` (`0x124f800`)
-- **Firmware / PSCI:** PSCI v1.0 (`0x10000`), SMC conduit, enters kernel at **EL1** (`CurrentEL=0x4`)
-- **Storage:** eMMC via Qualcomm MSM SDHCI (`7824900.sdhci`, HC regs `0x07824900`, core regs `0x07824000`, SDHCI v3.0, clock left active by LK)
-- **Display:** `720×1440` video-mode DSI panel (`ili9881c_hdplus_video_c3e`), LK continuous splash framebuffer at `0x90000000` (RGB888, 3 bytes/pixel)
-- **Touchscreen:** FocalTech (`focaltech@38`) on `i2c-msm-v2` (`0x078b7000`)
-- **Persistent Log:** Linux `ramoops` console buffer at `0x9ff00000` (512 KiB, no ECC, `sig=0x43474244`), readable from unprivileged Android `adb shell cat /sys/fs/pstore/console-ramoops-0`
-- **Bootloader:** Xiaomi LK (`aboot`), unlocked (`Device unlocked: true`, `Device critical unlocked: true`), Android boot image v1 (`page=2048`, `base=0x80000000`, `Image.gz` + appended DTBs). `fastboot boot` returns `remote: 'unknown reason'`; flashing `recovery` + `adb reboot recovery` boots custom images cleanly while keeping Android on `boot` untouched.
+Based on [hackiosx.dev](https://hackiosx.dev/), [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet), `ios-a5xelte` (4 KiB Cortex-A53 / GICv2 base), and `ios-sailfish` (Qualcomm QUP v2 I2C / SPMI v2 reference).
 
-## Base Selection
+> **Note:** This public repository contains **only open-source kernel patches, the bare-metal boot shim, and tooling**. No Apple IPSWs, root filesystem images, or proprietary device trees (`d22ap.adt`) are included.
 
-Evaluated `ios-sweet` (Snapdragon 732G, 16K, GICv3, UFS), `ios-topaz` (Snapdragon 685, 4K, GICv3, UFS), `ios-sailfish` (Snapdragon 821, 16K, 2 GB RAM), and `ios-a5xelte` (Exynos 7580: **8× Cortex-A53, 4K pages, ARMv8.0, GICv2, eMMC**).
+---
 
-Selected **`ios-a5xelte`** (`herolte` branch, patches `0001..0118` targeting `MACHINE_CONFIG=A5XELTE`) as our primary base because it already solves every ARMv8.0 / Cortex-A53 / 4K-page / GICv2 / HFS-root problem on identical `ID_AA64MMFR0_EL1=0x1122` silicon.
+## Current Status
 
-## Milestones
+- **Boots natively to the iOS 16.7.16 Lock Screen** (`launchd` → `dyld_shared_cache` on 4 KiB pages → `SpringBoard` → Apple logo → Lock Screen).
+- **Hardware & Kernel Support (`xnu/patches/0001..0123`):**
+  - **CPU:** ARMv8.0 Cortex-A53 (4 KiB pages, zero ARMv8.1 LSE atomics, `ID_AA64MMFR0_EL1=0x1122`), 4-core Cluster 1 SMP (`MPIDR 0x100..0x103`, `cpus=4`) via PSCI v1.0 + GICv2 (`0122`).
+  - **Interrupts & Timer:** Qualcomm QGIC2 (`GICD=0x0b000000`, `GICC=0x0b002000`), 19.2 MHz ARM Generic Timer virtual PPI **INTID 20**.
+  - **Storage:** Qualcomm MSM SDHCI eMMC (`0x07824900` / `0x07824000`, GCC `0x01842000`) mounting GPT `userdata` (`/dev/emmcroot0`, HFSX `IOSROOT`).
+  - **Display:** `AppleCLCD` over LK continuous splash framebuffer at `0x90000000` (`720×1440` RGB888, stride `2160`), with iPhone X `1125×2436` → `720×1440` scaling, 10-bit `w30r` / 8-bit `BGRA` unpack, and `pinefb_rgb=0..5` channel-order boot-arg (`0121`).
+  - **Input:** FocalTech (`0x38`) multitouch on BLSP1 QUP3 (`0x078b7000`, GPIO 10/11 SDA/SCL, GPIO 64 reset, GPIO 65 IRQ) + PM8953 PON Power/VolDown (SPMI Arbiter v2) & TLMM GPIO 91 VolUp routed into `SweetHID` (`0123`).
+  - **Security / Identity:** Built-in `SWEET AMFI` (XML entitlements, `0118`), `SWEET Sandbox`, `AppleKeyStore`, `iPhone10,3` identity (`0119`), and 4 KiB unsigned `dyld_shared_cache` support (`0120`).
+  - **Diagnostics:** Live 24bpp framebuffer console + Linux `ramoops` (`0x9ff00000`) serial mirroring readable from Android `/sys/fs/pstore/console-ramoops-0`.
 
-### 2026-12-14 — Stage 0: Bare-Metal Execution, Framebuffer & Persistent Logging (Verified on Device)
-- Extracted stock `/e/OS` (`e-4.5.1-a16-20261118715836-community-Mi439`) `boot.img`, `dtbo.img`, `vbmeta.img`, `recovery.img` via HTTP range requests.
-- Built `pine-shim` (`clang --target=aarch64-none-elf` + `ld.lld`, zero `ABS64` relocations), packed as Android boot image v1 (`Image.gz` + stock appended DTBs).
-- Flashed to `recovery` and booted via `adb reboot recovery`.
-- Verified bare-metal execution at `0x80080000` (EL1), live writes to `0x90000000` framebuffer (`0x3013bfdb` → `0xff0000ff`), and full register dump recovered via `/sys/fs/pstore/console-ramoops-0` after PSCI warm reset back into Android.
+See [docs/PORT_LOG.md](docs/PORT_LOG.md) for the complete bring-up log and silicon notes.
+
+---
+
+## Hardware Summary (`pine`)
+
+| Component | Specification |
+| --- | --- |
+| SoC | Qualcomm Snapdragon 439 (`SDM439` / `MSM8937`) |
+| CPU | 8× Cortex-A53 r0p4 (ARMv8.0+crypto, 4K/64K granules only, boot `MPIDR=0x100`) |
+| RAM | 2 GiB (`0x80000000..0x100000000`); XNU uses `0xc0000000..0xfe000000` (992 MiB) |
+| GIC / Timer | GICv2 (`0x0b000000` / `0x0b002000`), 19.2 MHz timer, virtual PPI = INTID 20 |
+| Display | `720×1440` DSI (`ili9881c_hdplus_video_c3e`), RGB888 framebuffer at `0x90000000` |
+| Storage | eMMC via Qualcomm MSM SDHCI (`0x07824900`); `userdata` (~9.36 GiB) |
+| Touch | FocalTech (`0x38`) on BLSP1 QUP3 (`0x078b7000`) |
+| Buttons | Power & VolDown: PM8953 PON (`0x0810` via SPMI v2); VolUp: TLMM GPIO 91 |
+
+---
+
+## How to Build & Flash
+
+### 1. Build XNU (`kernel.development.a5xelte`)
+Trigger the GitHub Actions workflow `.github/workflows/xnu.yml` (defaults to `macos-15`, ~10–19 min):
+
+```bash
+gh workflow run xnu.yml -f machine_config=A5XELTE -f runner=macos-15
+```
+
+Download the `xnu-kernel-macos-15` artifact to obtain `kernel.development.a5xelte`.
+
+### 2. Build the iOS 16.7.16 HFSX Root Volume
+Use the private companion repository (`ios-pine-root`) to build the 9400 MiB partition-less HFSX root image from the `iPhone10,3` `16.7.16` IPSW and extract `d22ap.adt` (place `d22ap.adt` at `research/ipsw-x/d22ap.adt`, which is gitignored).
+
+Convert the raw HFSX image to an Android sparse image and flash it to `userdata`:
+
+```bash
+python3 pine-shim/raw2simg.py ios-root.hfs root.simg
+fastboot flash userdata root.simg
+```
+
+### 3. Pack & Flash `pine-xnu-recovery.img`
+Requirements on macOS: Homebrew `llvm` (`clang`, `ld.lld`, `llvm-objcopy`), `python3`, `lz4`, and stock Redmi 7A appended DTBs (`appended0.dtb`, `appended1.dtb` extracted from stock `boot.img`).
+
+```bash
+./pine-shim/build_xnu.sh /path/to/kernel.development.a5xelte \
+  "debug=0xc serial=3 cpus=4 keepsyms=1 -enable_kprintf_spam -noprogress rd=emmcroot0 emmcroot=userdata emmcwrite=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 a5fb_noconsole=1 cs_enforcement_disable=1 pinefb_rgb=0"
+```
+
+Because Xiaomi Redmi 7A's LK rejects `fastboot boot`, flash `boot` and `recovery` directly:
+
+```bash
+fastboot flash boot pine-shim/out/pine-xnu-recovery.img
+fastboot flash recovery pine-shim/out/pine-xnu-recovery.img
+fastboot reboot
+```
+
+### Useful Boot-Args
+- `cpus=4` / `cpus=1` — switch between 4-core Cluster 1 SMP and single-core boot without rebuilding.
+- `pinefb_rgb=0..5` — select RGB byte permutation (`0=BGR`, `1=RGB`, `2=GRB`, `3=GBR`, `4=RBG`, `5=BRG`) without rebuilding.
+- `sweettouch=0` / `sweetkeys=0` — disable touch or hardware button polling if needed.
+- `a5fb_noconsole=1` — mute kernel framebuffer console once `AppleCLCD` takes over.
